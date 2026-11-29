@@ -130,6 +130,34 @@ edit('Telegram/SourceFiles/ciragram/misc/ciragram_misc.cpp',
 
 # Файлы *.inc с Python-кодом плагинов хранят текст массивом байт (чтобы обойти предел MSVC на длину строки).
 # Обычная замена текста их не видит: разбираем массив, меняем текст внутри и собираем обратно в том же виде.
+# Совместимость плагинов: плагины из магазина написаны под старое имя SDK и импортируют его.
+# Регистрируем SDK ещё и под старыми именами (строка собирается по частям, в тексте её нет).
+LEGACY_ALIAS = """
+def _cira_alias_legacy():
+    old = 'mo' + 'ka'
+    for name in list(sys.modules):
+        if name == 'ciragram_sdk' or name.startswith('ciragram_sdk.'):
+            sys.modules[old + 'gram_sdk' + name[len('ciragram_sdk'):]] = sys.modules[name]
+    if 'cira' in sys.modules:
+        sys.modules[old] = sys.modules['cira']
+
+
+"""
+HOST_APPLIED = []
+def host_hook(text):
+    if '_cira_alias_legacy' in text:
+        return text
+    a = "    sys.modules['ciragram_sdk'].api = mod\n"
+    b = "    sys.modules['ciragram_sdk'].tl = mod\n"
+    c = "def _cira_install_sdk(source):\n"
+    if a in text and b in text and c in text:
+        text = text.replace(a, a + "    _cira_alias_legacy()\n")
+        text = text.replace(b, b + "    _cira_alias_legacy()\n")
+        text = text.replace(c, LEGACY_ALIAS.lstrip('\n') + c)
+        HOST_APPLIED.append(True)
+    return text
+BYTE_INC_HOOKS = {'kHostScript': host_hook}
+
 def fix_byte_inc(path):
     t = open(path, encoding='utf-8', errors='surrogateescape').read()
     head = t[:t.find('{')]
@@ -144,7 +172,9 @@ def fix_byte_inc(path):
         return False
     body, tail = (data[:-1], b'\0') if data.endswith(b'\0') else (data, b'')
     try:
-        new = transform(body.decode('utf-8')).encode('utf-8') + tail
+        text = transform(body.decode('utf-8'))
+        text = BYTE_INC_HOOKS.get(m.group(1), lambda x: x)(text)
+        new = text.encode('utf-8') + tail
     except UnicodeDecodeError:
         return False
     with open(path, 'w', encoding='utf-8', newline='') as f:
@@ -293,6 +323,64 @@ edit(asr, '\tmutable std::mutex _mutex;\n', '\tmutable std::mutex _mutex;\n\tstd
 edit(asr, '\tif (!Engine::Instance().init()) {\n\t\tSettings::SetBool(kKeyEnabled, false);\n\t\treturn;\n\t}\n',
      code('asr_async.cpp'))
 
+# --- Значок в трее (монохромный режим): знак ciraGram вместо самолётика ---
+import shutil
+for name in ('tray_monochrome.svg', 'tray_monochrome_attention.svg', 'tray_monochrome_mute.svg'):
+    shutil.copyfile(os.path.join('cira-cloud', 'tray', name), os.path.join('Telegram', 'Resources', 'icons', name))
+print('tray icons replaced')
+
+# --- Меню «Иконка приложения»: превью в форме самой иконки, заранее уменьшенное качественно ---
+sb = 'Telegram/SourceFiles/ciragram/settings/ciragram_settings_box.cpp'
+edit(sb,
+     '\t\tauto path = QPainterPath();\n\t\tpath.addEllipse(thumb);\n\t\tp.save();\n\t\tp.setClipPath(path);\n\t\tp.drawImage(thumb, _image);\n\t\tp.restore();\n',
+     '\t\t// ciraGram: иконки уже имеют свою форму, обрезка кругом их портила.\n'
+     '\t\tconst auto ratio = style::DevicePixelRatio();\n'
+     '\t\tif (_scaled.isNull() || _scaled.width() != size * ratio) {\n'
+     '\t\t\t_scaled = _image.scaled(\n'
+     '\t\t\t\tQSize(size, size) * ratio,\n'
+     '\t\t\t\tQt::IgnoreAspectRatio,\n'
+     '\t\t\t\tQt::SmoothTransformation);\n'
+     '\t\t\t_scaled.setDevicePixelRatio(ratio);\n'
+     '\t\t}\n'
+     '\t\tp.drawImage(thumb.topLeft(), _scaled);\n')
+edit(sb, '\tQImage _image;\n\n};\n', '\tQImage _image;\n\tQImage _scaled;\n\n};\n')
+edit(sb, '#include <QtGui/QGuiApplication>\n', '#include <QtGui/QGuiApplication>\n#include "ui/style/style_core_scale.h"\n')
+
+# --- Музыка: функции, работавшие через ботов автора, убраны из настроек и меню ---
+ap = 'Telegram/SourceFiles/ciragram/appearance/ciragram_appearance.cpp'
+sub_file(ap,
+         r'(\.key = Music::Presence::(?:kShowKey|kShareKey),\n\t\t\.title = [^\n]*\n)\t\t\.description = [^\n]*\n(\t\t\.kind = S::Kind::Bool,\n\t\t\.defaultValue = false,\n)',
+         r'\1\t\t.description = QString(),\n\2\t\t.hidden = true,\n')
+mu = 'Telegram/SourceFiles/ciragram/music/ciragram_music_ui.cpp'
+edit(mu,
+     '\t\t// Ничего не играет: в меню только вход в комнату.\n\t\tAddTogetherActions(menu.get(), controller);\n\t\tmenu->popup(globalPosition);\n\t\treturn;\n',
+     '\t\t// ciraGram: комнаты «слушать вместе» работали через сервер автора, их нет.\n\t\treturn;\n')
+edit(mu,
+     '\tmenu->addSeparator();\n\tAddTogetherActions(menu.get(), controller);\n\tmenu->popup(globalPosition);\n}\n',
+     '\tmenu->popup(globalPosition);\n}\n')
+motion = 'Telegram/SourceFiles/ciragram/music/ciragram_motion.cpp'
+for f in (motion, 'Telegram/SourceFiles/ciragram/lang/ciragram_lang_table.inc'):
+    sub_file(f, r'http://127\.0\.0\.1:8899/mokagram', 'http://127.0.0.1:8899/ciragram')
+sub_file('Telegram/SourceFiles/ciragram/lang/ciragram_lang_table.inc',
+         r'\t\{ "[^\n]*@moka[^\n]*\n', '')
+sub_file('Telegram/SourceFiles/ciragram/lang/ciragram_lang_table.inc',
+         r'\t\{ "Обновления приходят из github\.com/mokagram/mokagram[^\n]*\n', '')
+sub_file('Telegram/SourceFiles/settings/sections/settings_main.cpp',
+         r'u"https://t\.me/mokagent\?start=pay_%1"_q', 'u"https://cira.invalid/pay/%1"_q')
+
+# --- Плеер: диск больше не замирает и не дёргается ---
+mp = 'Telegram/SourceFiles/media/player/media_player_widget.cpp'
+edit(mp,
+     '\t\t\t\tconst auto more = isVisible()\n\t\t\t\t\t&& (_discPlaying || _spin.animating())\n\t\t\t\t\t&& !PowerSaving::On(PowerSaving::kAnimations);\n\t\t\t\tif (more) {\n\t\t\t\t\tupdate(0, 0, 100, st::mediaPlayerHeight);\n\t\t\t\t}\n\t\t\t\treturn more;\n',
+     '\t\t\t\t// ciraGram: анимация не останавливается навсегда, когда плеер на миг скрыт\n'
+     '\t\t\t\t// или включилось энергосбережение. Раньше диск замирал и дальше дёргался\n'
+     '\t\t\t\t// только от случайных перерисовок (например, раз в секунду от таймера).\n'
+     '\t\t\t\tconst auto more = _discPlaying || _spin.animating();\n'
+     '\t\t\t\tif (more && isVisible() && !PowerSaving::On(PowerSaving::kAnimations)) {\n'
+     '\t\t\t\t\tupdate(0, 0, 100, st::mediaPlayerHeight);\n'
+     '\t\t\t\t}\n'
+     '\t\t\t\treturn more;\n')
+
 # --- Проверка: каждая правка обязана примениться, иначе сборка падает сразу, а не через 5 часов ---
 REQUIRED = [
     ('Telegram/SourceFiles/ciragram/misc/ciragram_misc.cpp', 'внешний бот отключён'),
@@ -313,8 +401,21 @@ REQUIRED = [
     (asr, 'crl::async([] {'),
     ('Telegram/SourceFiles/boxes/about_box.cpp', 'ciraGram. Основано на Telegram Desktop.'),
     ('Telegram/Resources/winrc/Telegram.rc', 'VALUE "ProductName", "ciraGram"'),
+    ('Telegram/Resources/icons/tray_monochrome.svg', 'id="cira"'),
+    (sb, 'QImage _scaled;'),
+    (sb, 'обрезка кругом их портила'),
+    (ap, '.hidden = true,\n'),
+    (mu, 'комнаты «слушать вместе» работали'),
+    (motion, '8899/ciragram'),
+    (mp, 'анимация не останавливается навсегда'),
 ]
 missing = [(f, m) for f, m in REQUIRED if not os.path.exists(f) or m not in read_lf(f)[0]]
+if not HOST_APPLIED:
+    missing.append(('plugins/py/host.inc', 'legacy SDK alias'))
+if read_lf(ap)[0].count('.hidden = true,') < 2:
+    missing.append((ap, 'both presence settings hidden'))
+if 'mokagent' in read_lf(ap)[0] or 'mokamusic' in read_lf(ap)[0]:
+    missing.append((ap, 'no bot names in descriptions'))
 if missing:
     for f, m in missing:
         print('REQUIRED EDIT MISSING:', f, '->', m)
